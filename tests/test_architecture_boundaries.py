@@ -3083,7 +3083,9 @@ def test_attention_profile_roles_have_one_owner_and_a_stable_facade() -> None:
         "backends": {
             "_resolve_compiled_create_block_mask",
             "_resolve_compiled_flex_attention",
+            "_scaled_dot_product_attention",
             "apply_attention_backend",
+            "sdpa_backends_without_cudnn",
             "resolve_attention_profile_backend",
             "select_attention_profile_mask",
             "shared_flex_kernel_options",
@@ -3116,7 +3118,7 @@ def test_attention_profile_roles_have_one_owner_and_a_stable_facade() -> None:
     }
     all_names = set().union(*owner_names.values())
 
-    assert len(all_names) == 25
+    assert len(all_names) == 27
     assert not _top_level_definitions(ATTENTION_PROFILE_ROLE_PATHS["facade"])
     assert all(
         sum(

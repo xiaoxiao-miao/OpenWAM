@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from open_wam.models.common.attention_contracts import PreparedAttentionProfile
 
@@ -114,6 +115,35 @@ def select_attention_profile_mask(
     )
 
 
+def sdpa_backends_without_cudnn() -> list[SDPBackend]:
+    """Allow every SDPA implementation except the cuDNN backward kernel.
+
+    On the captured Episode 3419 / seed 2 query, cuDNN SDPA backward writes a
+    non-finite dQ for one head vector while flash, memory-efficient, and math
+    stay finite. The dispatcher otherwise selects that kernel for the
+    transposed ``[B, H, S, D]`` query.
+    """
+
+    if not torch.cuda.is_available():
+        return []
+    selected: list[SDPBackend] = []
+    if torch.backends.cuda.flash_sdp_enabled():
+        selected.append(SDPBackend.FLASH_ATTENTION)
+    if torch.backends.cuda.mem_efficient_sdp_enabled():
+        selected.append(SDPBackend.EFFICIENT_ATTENTION)
+    if torch.backends.cuda.math_sdp_enabled():
+        selected.append(SDPBackend.MATH)
+    return selected or [SDPBackend.MATH]
+
+
+def _scaled_dot_product_attention(query, key, value, **kwargs) -> torch.Tensor:
+    attention = torch.nn.functional.scaled_dot_product_attention
+    if query.is_cuda:
+        with sdpa_kernel(sdpa_backends_without_cudnn(), set_priority=True):
+            return attention(query, key, value, **kwargs)
+    return attention(query, key, value, **kwargs)
+
+
 def apply_attention_backend(
     *,
     query: torch.Tensor,
@@ -124,9 +154,7 @@ def apply_attention_backend(
     kernel_options: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     if attention_mask is not None:
-        return torch.nn.functional.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask
-        )
+        return _scaled_dot_product_attention(query, key, value, attn_mask=attention_mask)
     if block_mask is not None:
         if flex_attention is None:
             raise RuntimeError("FlexAttention is not available in this torch build.")
@@ -138,7 +166,7 @@ def apply_attention_backend(
         return flex_attention(
             query, key, value, block_mask=block_mask, kernel_options=kernel_options
         )
-    return torch.nn.functional.scaled_dot_product_attention(query, key, value)
+    return _scaled_dot_product_attention(query, key, value)
 
 
 __all__ = [

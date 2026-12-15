@@ -542,7 +542,310 @@ class TrainingRuntime:
         self.train_state.epoch_index += 1
         self.train_state.next_batch_index = 0
 
+    def _train_micro_step_with_numerical_guard(self, batch) -> None:
+        from open_wam.training.numerical_guard import (
+            BackwardProbe,
+            TransformerLayerProbe,
+            append_jsonl,
+            backward_probe_enabled,
+            configure_sdpa_backend,
+            guard_directory,
+            layout_records,
+            loss_mask_count,
+            optimizer_state_report,
+            parameter_snapshot,
+            rank_flags,
+            relative_parameter_update,
+            sample_records,
+            save_failure_tensors,
+            startup_record,
+            summarize_gradients,
+            tensor_report,
+        )
+
+        if not getattr(self, "_numerical_guard_announced", False):
+            self._numerical_guard_announced = True
+            self._numerical_layer_probe = TransformerLayerProbe()
+            self._numerical_layer_probe.install(self.model)
+            self._numerical_backward_probe = None
+            if backward_probe_enabled():
+                self._numerical_backward_probe = BackwardProbe()
+                self._numerical_backward_probe.install(self.model)
+            record = startup_record()
+            record["sdpa"] = configure_sdpa_backend()
+            record["rank"] = int(getattr(self.strategy, "rank", 0))
+            append_jsonl(guard_directory(self) / f"rank{record['rank']}.jsonl", {
+                "type": "startup",
+                **record,
+            })
+            if int(record["rank"]) == 0 and callable(getattr(self.log_sink, "log_event", None)):
+                self.log_sink.log_event(name="numerical_guard_start", payload=record)
+
+        probe: TransformerLayerProbe = self._numerical_layer_probe
+        probe.reset()
+        backward_probe: BackwardProbe | None = getattr(self, "_numerical_backward_probe", None)
+        if backward_probe is not None:
+            backward_probe.reset()
+        device_batch = self.step_executor.batch_adapter.move_to_device(
+            batch, self.strategy.device
+        )
+        self.model.train()
+        gradient_accumulation_steps = max(
+            1, self.config.training.gradient_accumulation_steps
+        )
+        should_update = (
+            self.train_state.global_step + 1
+        ) % gradient_accumulation_steps == 0
+        self.strategy.set_gradient_sync(self.model, enabled=should_update)
+        stage = None
+        forward_error = None
+        result = None
+        loss = None
+        with self.strategy.autocast_context():
+            try:
+                result = self.step_executor.forward_train(device_batch)
+                loss = result.loss / gradient_accumulation_steps
+            except Exception as exc:  # noqa: BLE001 - recorded, then synchronized
+                forward_error = exc
+                stage = "forward"
+        input_report = tensor_report(getattr(device_batch, "video_latents", None))
+        text_report = tensor_report(getattr(device_batch, "text_context", None))
+        if stage is None and (
+            input_report.get("finite") is False or text_report.get("finite") is False
+        ):
+            stage = "input"
+        if stage is None and forward_error is None and loss is not None:
+            if not bool(torch.isfinite(loss.detach()).all().item()):
+                stage = "loss"
+        if stage is None and probe.first_nonfinite_layer is not None:
+            stage = "forward"
+        backward_error = None
+        flow_pred = None
+        if backward_probe is not None and result is not None:
+            artifacts = getattr(getattr(result, "decoder_artifacts", None), "payload", None)
+            candidate = getattr(artifacts, "flow_pred", None)
+            if isinstance(candidate, torch.Tensor) and candidate.requires_grad:
+                candidate.retain_grad()
+                flow_pred = candidate
+        if forward_error is None and loss is not None:
+            try:
+                self.strategy.backward(loss)
+            except Exception as exc:  # noqa: BLE001 - recorded, then synchronized
+                backward_error = exc
+                stage = stage or "backward"
+        if result is not None:
+            self._accumulate_train_metrics(result.metrics)
+        self.train_state.global_step += 1
+        self.train_state.seen_batches += 1
+
+        payload, aux = _guard_policy_payload(result)
+        loss_mask = getattr(payload, "future_loss_mask", None)
+        timesteps = getattr(payload, "timesteps", None)
+        attention_mask = aux.get("attention_mask") if isinstance(aux, dict) else None
+        diagnostics = getattr(result, "numerical_diagnostics", None) if result is not None else None
+        rank = int(getattr(self.strategy, "rank", 0))
+        record = {
+            "type": "micro_step",
+            "rank": rank,
+            "global_step": int(self.train_state.global_step),
+            "optimizer_step_before_update": int(self.train_state.optimizer_step),
+            "will_update": bool(should_update),
+            "samples": sample_records(device_batch),
+            "input_latent": input_report,
+            "text_embedding": text_report,
+            "text_dropout": diagnostics,
+            "timestep": tensor_report(timesteps),
+            "valid_target_count": loss_mask_count(loss_mask),
+            "layouts": layout_records(aux.get("layouts") if isinstance(aux, dict) else None),
+            "attention_mask": tensor_report(attention_mask),
+            "loss": None if loss is None else tensor_report(loss.detach()),
+            "first_nonfinite_layer": probe.first_nonfinite_layer,
+            "backward_probe": None if backward_probe is None else backward_probe.report(),
+            "flow_pred_grad": None if flow_pred is None else tensor_report(flow_pred.grad),
+            "stage": stage,
+            "forward_error": None if forward_error is None else f"{type(forward_error).__name__}: {forward_error}",
+            "backward_error": None if backward_error is None else f"{type(backward_error).__name__}: {backward_error}",
+        }
+        guard_path = guard_directory(self) / f"rank{rank}.jsonl"
+        append_jsonl(guard_path, record)
+
+        local_bad = stage is not None or forward_error is not None or backward_error is not None
+        flags = rank_flags(local_bad, self.strategy.device)
+        if any(flags):
+            self._abort_numerical_failure(
+                record=record,
+                flags=flags,
+                stage=stage or "peer",
+                tensors={
+                    "video_latents": getattr(device_batch, "video_latents", None),
+                    "text_context": getattr(device_batch, "text_context", None),
+                    "attention_mask": attention_mask,
+                    "future_loss_mask": loss_mask,
+                    "timesteps": timesteps,
+                },
+            )
+
+        if not should_update:
+            return
+
+        self.strategy.unscale_(self.optimizer)
+        distributed = bool(getattr(self.strategy, "distributed", False))
+        grad_report = summarize_gradients(self.model, distributed=distributed)
+        max_grad_norm = self.config.training.max_grad_norm
+        if max_grad_norm is not None:
+            clip_norm = self.strategy.clip_grad_norm_(self.model.parameters(), max_grad_norm)
+            before = grad_report["grad_norm_before_clip"]
+            after = None if before is None else min(float(before), float(max_grad_norm))
+            grad_report["grad_norm_after_clip"] = after
+            grad_report["clip_norm"] = None if not torch.isfinite(clip_norm) else float(clip_norm.detach().float().cpu().item())
+        else:
+            grad_report["grad_norm_after_clip"] = grad_report["grad_norm_before_clip"]
+        grad_bad = not bool(grad_report["grad_finite"])
+        grad_flags = rank_flags(grad_bad, self.strategy.device)
+        record["gradient"] = grad_report
+        append_jsonl(guard_path, {"type": "gradient", "rank": rank, **grad_report, "flags": grad_flags})
+        if any(grad_flags):
+            self._report_nonfinite_gradients()
+            self._abort_numerical_failure(
+                record={**record, "gradient": grad_report, "flags": grad_flags},
+                flags=grad_flags,
+                stage="gradient",
+                tensors={},
+            )
+
+        snapshots = parameter_snapshot(self.model)
+        _normalize_optimizer_state_dtypes(self.optimizer)
+        self.strategy.optimizer_step(self.optimizer)
+        self.scheduler.step()
+        self.strategy.zero_grad(self.optimizer)
+        self.strategy.set_gradient_sync(self.model, enabled=True)
+        self.train_state.optimizer_step += 1
+
+        parameter_report = relative_parameter_update(
+            self.model, snapshots, distributed=distributed
+        )
+        optimizer_report = optimizer_state_report(self.optimizer)
+        update_bad = (
+            not parameter_report["parameters_finite"]
+            or not optimizer_report["optimizer_state_finite"]
+        )
+        update_flags = rank_flags(update_bad, self.strategy.device)
+        lr_after = float(self.scheduler.get_last_lr()[0])
+        memory = {}
+        if torch.cuda.is_available():
+            memory = {
+                "gpu_allocated_bytes": int(torch.cuda.memory_allocated()),
+                "gpu_peak_allocated_bytes": int(torch.cuda.max_memory_allocated()),
+            }
+        update_record = {
+            "type": "optimizer_step",
+            "rank": rank,
+            "optimizer_step": int(self.train_state.optimizer_step),
+            "lr": lr_after,
+            "gradient": grad_report,
+            "parameters": parameter_report,
+            "optimizer_state": optimizer_report,
+            "memory": memory,
+            "flags": update_flags,
+        }
+        append_jsonl(guard_path, update_record)
+        if any(update_flags):
+            self._abort_numerical_failure(
+                record=update_record,
+                flags=update_flags,
+                stage="optimizer_update",
+                tensors={},
+            )
+
+        metric_payload = self._finalize_accumulated_train_metrics()
+        if "latent_mse" in metric_payload:
+            metric_payload["latent_loss"] = metric_payload["latent_mse"]
+        if "action_mse" in metric_payload:
+            metric_payload["action_loss"] = metric_payload["action_mse"]
+        metric_payload["lr"] = lr_after
+        if grad_report["grad_norm_before_clip"] is not None:
+            metric_payload["grad_norm"] = float(grad_report["grad_norm_before_clip"])
+        if grad_report["grad_norm_after_clip"] is not None:
+            metric_payload["grad_norm_after_clip"] = float(grad_report["grad_norm_after_clip"])
+        if parameter_report["parameter_norm"] is not None:
+            metric_payload["parameter_norm"] = float(parameter_report["parameter_norm"])
+        if parameter_report["relative_parameter_update"] is not None:
+            metric_payload["relative_parameter_update"] = float(
+                parameter_report["relative_parameter_update"]
+            )
+        metric_payload["optimizer_state_finite"] = float(
+            optimizer_report["optimizer_state_finite"]
+        )
+        if memory:
+            metric_payload["gpu_peak_allocated_bytes"] = float(
+                memory["gpu_peak_allocated_bytes"]
+            )
+        if (
+            self.config.trainer.log_every_n_steps <= 1
+            or self.train_state.optimizer_step % self.config.trainer.log_every_n_steps
+            == 0
+        ):
+            self.log_sink.log_metrics(
+                step=self.train_state.optimizer_step,
+                phase="train",
+                metrics=metric_payload,
+            )
+
+    def _abort_numerical_failure(
+        self,
+        *,
+        record: dict,
+        flags: list[int],
+        stage: str,
+        tensors: dict,
+    ) -> None:
+        from open_wam.training.numerical_guard import (
+            append_jsonl,
+            guard_directory,
+            save_failure_tensors,
+        )
+
+        rank = int(getattr(self.strategy, "rank", 0))
+        failure = {
+            "type": "numerical_failure",
+            "stage": stage,
+            "rank": rank,
+            "rank_flags": flags,
+            "optimizer_step": int(self.train_state.optimizer_step),
+            "global_step": int(self.train_state.global_step),
+            "record": record,
+        }
+        directory = guard_directory(self) / f"rank{rank}" / f"failure_global_{self.train_state.global_step}"
+        save_failure_tensors(directory, {**failure, **tensors})
+        append_jsonl(guard_directory(self) / f"rank{rank}.jsonl", failure)
+        if rank == 0 and callable(getattr(self.log_sink, "log_event", None)):
+            self.log_sink.log_event(
+                name="numerical_failure",
+                payload={
+                    "stage": stage,
+                    "rank_flags": flags,
+                    "optimizer_step": int(self.train_state.optimizer_step),
+                    "global_step": int(self.train_state.global_step),
+                    "dump": str(directory),
+                },
+            )
+        print(
+            f"[open_wam][numerical_guard] rank={rank} stage={stage} "
+            f"global_step={self.train_state.global_step} flags={flags}",
+            flush=True,
+        )
+        raise RuntimeError(
+            "Non-finite numerical state detected at "
+            f"{stage} on ranks {flags} before a further optimizer update. "
+            f"Dump: {directory}"
+        )
+
     def _train_micro_step(self, batch) -> None:
+        from open_wam.training.numerical_guard import numerical_guard_enabled
+
+        if numerical_guard_enabled():
+            self._train_micro_step_with_numerical_guard(batch)
+            return
         device_batch = self.step_executor.batch_adapter.move_to_device(
             batch, self.strategy.device
         )
@@ -810,6 +1113,17 @@ class TrainingRuntime:
         if dist.is_initialized():
             dist.all_reduce(reduced, op=dist.ReduceOp.MAX)
         return reduced
+
+
+def _guard_policy_payload(result):
+    output = getattr(result, "output", None)
+    policy = getattr(output, "policy_output", None)
+    artifacts = getattr(policy, "decoder_artifacts", None)
+    payload = getattr(artifacts, "payload", None)
+    aux = getattr(policy, "aux", None)
+    if not isinstance(aux, dict):
+        aux = {}
+    return payload, aux
 
 
 def _set_sampler_epoch(loader: DataLoader, epoch: int) -> None:

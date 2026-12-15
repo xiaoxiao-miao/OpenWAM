@@ -58,7 +58,6 @@ def decode_video(
     container_fps = 0.0
     kept: list[np.ndarray] = []
     source_ids: list[int] = []
-    position = 0
     total = 0
 
     with av.open(io.BytesIO(data)) as container:
@@ -81,9 +80,12 @@ def decode_video(
         # decoded in full is gigabytes of RGB held at once, and most of it is
         # discarded a moment later by resampling — with many processes on one
         # node that surplus is what runs the machine out of memory.
-        step = 1.0
-        if target_fps and source_fps > target_fps > 0:
-            step = source_fps / target_fps
+        # The kept count is ceil(seen * target/source). That is the streaming
+        # count build_manifest.py accepts. A running `position += step` test
+        # stops one frame early on some lengths, and the following 1+4k trim
+        # then drops a whole VAE group.
+        downsample = bool(target_fps and source_fps > float(target_fps) > 0)
+        target = float(target_fps) if downsample else source_fps
 
         for frame in container.decode(stream):
             if frame.pts is None:
@@ -99,10 +101,9 @@ def decode_video(
                 and moment >= stop - _TIMESTAMP_BOUNDARY_EPSILON_SECONDS
             ):
                 break
-            if total >= position:
+            if not downsample or len(kept) < math.ceil((total + 1) * target / source_fps):
                 kept.append(frame.to_ndarray(format="rgb24"))
                 source_ids.append(total)
-                position += step
             total += 1
 
     if not kept:
@@ -112,7 +113,8 @@ def decode_video(
     # The effective rate of `kept`, not the rate of the source. Returning the
     # source rate here is what made the caller decimate an already-decimated
     # array and write latents at half the requested rate.
-    return Decoded(np.stack(kept), source_fps / step, source_fps, total, source_ids)
+    kept_fps = target if downsample else source_fps
+    return Decoded(np.stack(kept), kept_fps, source_fps, total, source_ids)
 
 
 def resample_indices(num_frames: int, src_fps: float, dst_fps: float) -> list[int]:

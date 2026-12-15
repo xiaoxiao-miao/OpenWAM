@@ -152,12 +152,13 @@ def _is_dtensor_grad(grad: torch.Tensor) -> bool:
     return isinstance(grad, DTensor)
 
 
-def _clip_grad_norm_mixed(
-    parameters,
-    max_grad_norm: float,
-    *,
-    distributed: bool,
-) -> torch.Tensor:
+def global_grad_norm(parameters, *, distributed: bool) -> torch.Tensor:
+    """Return the global gradient norm without changing any gradient.
+
+    DTensor shards contribute their local sum of squares and are all-reduced.
+    Replicated tensors contribute once, on the rank that owns the tensor.
+    """
+
     grads: list[torch.Tensor] = [
         param.grad for param in parameters if getattr(param, "grad", None) is not None
     ]
@@ -183,7 +184,23 @@ def _clip_grad_norm_mixed(
     if distributed and dist.is_initialized():
         dist.all_reduce(total_dtensor_sq, op=dist.ReduceOp.SUM)
 
-    total_norm = torch.sqrt(local_tensor_sq + total_dtensor_sq)
+    return torch.sqrt(local_tensor_sq + total_dtensor_sq)
+
+
+def _clip_grad_norm_mixed(
+    parameters,
+    max_grad_norm: float,
+    *,
+    distributed: bool,
+) -> torch.Tensor:
+    grads: list[torch.Tensor] = [
+        param.grad for param in parameters if getattr(param, "grad", None) is not None
+    ]
+    total_norm = global_grad_norm(parameters, distributed=distributed)
+    if not grads:
+        return total_norm
+
+    reduction_device = total_norm.device
     max_norm_tensor = torch.tensor(
         float(max_grad_norm),
         device=reduction_device,

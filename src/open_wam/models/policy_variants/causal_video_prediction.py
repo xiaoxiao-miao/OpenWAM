@@ -467,6 +467,7 @@ class CausalVideoPredictionPolicyVariant(PolicyVariant):
             "timesteps": timesteps,
             "scheduler": scheduler,
             "future_loss_mask": future_loss_mask,
+            "attention_mask": attention_mask,
             "layouts": layouts,
         }
 
@@ -729,6 +730,7 @@ class CausalVideoPredictionPolicyVariant(PolicyVariant):
                 "architecture": "causal_video_prediction",
                 "program": self.config.program.value,
                 "layouts": rollout["layouts"],
+                "attention_mask": rollout.get("attention_mask"),
             },
         )
 

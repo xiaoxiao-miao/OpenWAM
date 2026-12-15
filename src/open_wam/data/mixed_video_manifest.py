@@ -334,6 +334,14 @@ def _local_latent_path(
 
 
 def _parse_tasks(row: dict[str, str]) -> tuple[str, ...]:
+    """Return native instructions without splitting them on commas.
+
+    A plain sentence keeps its commas and quotation marks. ``|`` and ``;`` still
+    separate multiple instructions.
+    A bracketed list splits on commas only outside quotes, so a comma inside a
+    quoted instruction stays part of that instruction.
+    """
+
     raw = (
         _string_field(row, "tasks")
         or _string_field(row, "task")
@@ -342,13 +350,33 @@ def _parse_tasks(row: dict[str, str]) -> tuple[str, ...]:
     if raw is None:
         return ()
     cleaned = raw.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1]
-    tasks = [
-        item.strip().strip("'\"")
-        for item in cleaned.replace("|", ",").replace(";", ",").split(",")
-    ]
-    return tuple(item for item in tasks if item)
+    bracketed = cleaned.startswith("[") and cleaned.endswith("]")
+    if bracketed:
+        cleaned = cleaned[1:-1].strip()
+    items: list[str] = []
+    current: list[str] = []
+    quote: str | None = None
+    for char in cleaned:
+        if bracketed and quote is not None:
+            if char == quote:
+                quote = None
+            else:
+                current.append(char)
+            continue
+        if bracketed and char in {"'", '"'}:
+            quote = char
+            continue
+        if char in {"|", ";"} or (bracketed and char == ","):
+            item = "".join(current).strip()
+            if item:
+                items.append(item)
+            current = []
+            continue
+        current.append(char)
+    item = "".join(current).strip()
+    if item:
+        items.append(item)
+    return tuple(items)
 
 
 def _string_field(

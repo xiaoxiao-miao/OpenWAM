@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Protocol
@@ -33,6 +34,7 @@ class TrainStepResult:
     loss: torch.Tensor
     metrics: dict[str, torch.Tensor]
     output: VariantPipelineTrainOutput
+    numerical_diagnostics: dict[str, object] | None = None
 
 
 class BatchAdapter(Protocol):
@@ -232,6 +234,11 @@ class PipelineTrainStepExecutor:
                 "set training.sample_loss_weight_mode=none."
             )
         prepared = self._apply_text_condition_dropout(prepared)
+        numerical_diagnostics = None
+        if os.getenv("OPEN_WAM_NUMERICAL_GUARD", "0") == "1":
+            from open_wam.training.numerical_guard import text_dropout_diagnostics
+
+            numerical_diagnostics = text_dropout_diagnostics(prepared)
         if prepared.views is not None:
             output = self.pipeline(
                 views=prepared.views,
@@ -261,7 +268,12 @@ class PipelineTrainStepExecutor:
         if self.training_config.sample_loss_weight_mode != SampleLossWeightMode.NONE:
             metrics["unweighted_loss"] = output.decoder_output.loss.detach()
             metrics["sample_loss_weight"] = sample_loss_weight.detach()
-        return TrainStepResult(loss=loss, metrics=metrics, output=output)
+        return TrainStepResult(
+            loss=loss,
+            metrics=metrics,
+            output=output,
+            numerical_diagnostics=numerical_diagnostics,
+        )
 
     def _apply_text_condition_dropout(
         self,

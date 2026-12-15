@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import sys
 
 import av
@@ -114,6 +115,36 @@ def test_manifest_rejects_temporally_truncated_payload(tmp_path):
                 )
             )
         )
+
+
+def test_downsampling_keeps_the_manifest_streaming_count():
+    """81 frames at 25 fps used to keep 45 frames at 15 fps after the 1+4k trim.
+
+    The manifest accepts ceil(81 * 15/25) = 49. A step accumulator stops one
+    frame early, and the VAE trim then discards the whole last group.
+    """
+
+    payload = io.BytesIO()
+    with av.open(payload, "w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=25)
+        stream.width = stream.height = 16
+        stream.pix_fmt = "yuv420p"
+        for _ in range(81):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 16, 3), 40, np.uint8), format="rgb24"
+            )
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    result = decode_video(
+        payload.getvalue(),
+        target_fps=15,
+        declared_fps=25,
+    )
+    assert result.source_frames == 81
+    assert len(result.frames) == math.ceil(81 * 15 / 25)
+    assert result.source_ids[-1] >= 81 - 3
 
 
 def test_float32_packed_timestamp_keeps_boundary_frame():

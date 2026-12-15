@@ -4,6 +4,9 @@ from open_wam.models.visual_tower.exact_runtime import prepare_exact_single_stre
 import pytest
 import torch
 
+from torch.nn.attention import SDPBackend
+
+from open_wam.models.common.attention_backends import sdpa_backends_without_cudnn
 from open_wam.models.common import (
     AttentionProfileSpec,
     apply_attention_backend,
@@ -519,3 +522,10 @@ def test_exact_replica_core_uses_slot_pool_cache_backend() -> None:
     cleared_state = core._exact_runtime_caches[cache_name]
     assert cleared_state.self_attention_kv[0].key is not None
     assert cleared_state.self_attention_kv[0].key.shape[2] == 4
+
+
+def test_sdpa_backend_allow_list_excludes_cudnn() -> None:
+    selected = sdpa_backends_without_cudnn()
+    assert SDPBackend.CUDNN_ATTENTION not in selected
+    if torch.cuda.is_available():
+        assert selected
