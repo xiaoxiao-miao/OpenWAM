@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -16,10 +17,23 @@ from open_wam.artifacts.resolver import ArtifactResolver
 
 __all__ = [
     "MixedVideoLatentRepository",
+    "MixedVideoLatentSidecar",
+    "load_mixed_video_latent_sidecar",
     "load_mixed_video_latent_tensor",
     "mixed_video_latent_cache_key",
     "resolve_mixed_video_latent_path",
 ]
+
+
+@dataclass(frozen=True)
+class MixedVideoLatentSidecar:
+    """Video latent plus the condition record and frame ids stored beside it."""
+
+    video: torch.Tensor
+    condition: torch.Tensor | None
+    frame_ids: tuple[int, ...]
+    frame_id_timebase_fps: float | None
+    source_fps: float | None
 
 
 def resolve_mixed_video_latent_path(
@@ -74,6 +88,12 @@ def load_mixed_video_latent_tensor(
 
     with (resolver or ArtifactResolver()).materialize(path) as materialized:
         payload = load_tensor_artifact(materialized)
+    return _cthw_latent(payload, key=key, path=path)
+
+
+def _cthw_latent(payload: object, *, key: str, path: Path) -> torch.Tensor:
+    """Return contiguous float32 CTHW from an already loaded artifact."""
+
     layout = "CTHW"
     if isinstance(payload, torch.Tensor):
         tensor = payload
@@ -97,6 +117,58 @@ def load_mixed_video_latent_tensor(
     return tensor.to(dtype=torch.float32).contiguous()
 
 
+def load_mixed_video_latent_sidecar(
+    path: Path,
+    *,
+    key: str,
+    resolver: ArtifactResolver | None = None,
+    with_supervision: bool = False,
+) -> MixedVideoLatentSidecar:
+    """Load one sidecar. Supervision fields are read only when requested."""
+
+    with (resolver or ArtifactResolver()).materialize(path) as materialized:
+        payload = load_tensor_artifact(materialized)
+    video = _cthw_latent(payload, key=key, path=path)
+    if not with_supervision or not isinstance(payload, dict):
+        return MixedVideoLatentSidecar(
+            video=video,
+            condition=None,
+            frame_ids=(),
+            frame_id_timebase_fps=None,
+            source_fps=None,
+        )
+    condition = None
+    if "condition_latent" in payload:
+        condition_tensor = payload["condition_latent"]
+        if not isinstance(condition_tensor, torch.Tensor) or condition_tensor.ndim != 4:
+            raise ValueError(f"condition_latent at {path} must be a rank-four tensor.")
+        layout = payload.get("latent_layout", "CTHW")
+        if layout == "THWC":
+            condition_tensor = condition_tensor.permute(3, 0, 1, 2)
+        elif layout != "CTHW":
+            raise ValueError(f"Unsupported latent_layout {layout!r} at {path}; expected CTHW or THWC.")
+        condition = condition_tensor.to(dtype=torch.float32).contiguous()
+        if tuple(condition.shape) != tuple(video.shape):
+            raise ValueError(
+                f"condition_latent shape {tuple(condition.shape)} does not match latent {tuple(video.shape)} at {path}."
+            )
+    raw_ids = payload.get("frame_ids") or []
+    source_fps = None
+    raw_source = payload.get("raw_source")
+    if isinstance(raw_source, dict) and raw_source.get("fps") is not None:
+        source_fps = float(raw_source["fps"])
+    elif payload.get("ori_fps") is not None:
+        source_fps = float(payload["ori_fps"])
+    timebase = payload.get("frame_id_timebase_fps")
+    return MixedVideoLatentSidecar(
+        video=video,
+        condition=condition,
+        frame_ids=tuple(int(value) for value in raw_ids),
+        frame_id_timebase_fps=None if timebase is None else float(timebase),
+        source_fps=source_fps,
+    )
+
+
 def mixed_video_latent_cache_key(
     stream: MixedVideoStreamRecord,
 ) -> str:
@@ -114,8 +186,8 @@ class MixedVideoLatentRepository:
         self.data_config = data_config
         self.resolver = ArtifactResolver(data_config.artifact_cache)
         self.cache: OrderedDict[
-            tuple[str, str, str],
-            torch.Tensor,
+            tuple[str, str, str, bool],
+            MixedVideoLatentSidecar,
         ] = OrderedDict()
 
     @property
@@ -127,12 +199,23 @@ class MixedVideoLatentRepository:
         )
 
     def load(self, stream: MixedVideoStreamRecord) -> torch.Tensor:
-        """Load one stream sidecar and update its LRU position."""
+        """Load one stream's video latent and update its LRU position."""
+
+        return self.load_sidecar(stream, with_supervision=False).video
+
+    def load_sidecar(
+        self,
+        stream: MixedVideoStreamRecord,
+        *,
+        with_supervision: bool,
+    ) -> MixedVideoLatentSidecar:
+        """Load video latents, and condition/frame ids when supervision is requested."""
 
         cache_key = (
             stream.source_id,
             mixed_video_latent_cache_key(stream),
             stream.latent_key,
+            bool(with_supervision),
         )
         if cache_key in self.cache:
             self.cache.move_to_end(cache_key)
@@ -142,8 +225,13 @@ class MixedVideoLatentRepository:
             cache_dir=self.data_config.cache_dir,
             resolver=self.resolver,
         )
-        latents = load_mixed_video_latent_tensor(path, key=stream.latent_key, resolver=self.resolver)
-        self.cache[cache_key] = latents
+        sidecar = load_mixed_video_latent_sidecar(
+            path,
+            key=stream.latent_key,
+            resolver=self.resolver,
+            with_supervision=with_supervision,
+        )
+        self.cache[cache_key] = sidecar
         while len(self.cache) > self.cache_capacity:
             self.cache.popitem(last=False)
-        return latents
+        return sidecar

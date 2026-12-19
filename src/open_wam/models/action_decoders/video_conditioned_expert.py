@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -415,12 +416,16 @@ def init_conditioned_action_expert_from_video_core(
         return
     if mode not in {"video_weight_copy", "video_weight_interpolate"}:
         raise ValueError(f"Unsupported action expert init mode {mode!r}.")
+    # After packed assembly the owning ModuleLists are empty. execution_blocks
+    # is the non-owning view of the blocks that still hold the parameters.
+    video_block_sequence = video_core.execution_blocks
+    action_block_sequence = action_expert.execution_blocks
     video_blocks = _select_video_blocks_for_action_expert(
-        video_blocks=video_core.blocks,
-        target_layer_count=len(action_expert.blocks),
+        video_blocks=video_block_sequence,
+        target_layer_count=len(action_block_sequence),
         mode=mode,
     )
-    if len(action_expert.blocks) != len(video_blocks):
+    if len(action_block_sequence) != len(video_blocks):
         raise ValueError(
             "Action expert initialization resolved the wrong number of source layers, "
             f"got action={len(action_expert.blocks)}, selected_video={len(video_blocks)}."
@@ -460,7 +465,7 @@ def init_conditioned_action_expert_from_video_core(
                 f"got action={tuple(action_expert.scale_shift_table.shape)}, "
                 f"video={tuple(video_core.scale_shift_table.shape)}."
             )
-        for action_block, video_block in zip(action_expert.blocks, video_blocks, strict=True):
+        for action_block, video_block in zip(action_block_sequence, video_blocks, strict=True):
             _load_resized_state_dict(
                 action_block,
                 video_block.state_dict(),
@@ -470,7 +475,7 @@ def init_conditioned_action_expert_from_video_core(
 
 def _select_video_blocks_for_action_expert(
     *,
-    video_blocks: nn.ModuleList,
+    video_blocks: Sequence[nn.Module],
     target_layer_count: int,
     mode: str,
 ) -> list[nn.Module]:

@@ -253,6 +253,9 @@ class MixedVideoDataConfig(DataConfig):
     weight_mode: MixedVideoWeightMode = MixedVideoWeightMode.PROPORTIONAL_TO_SIZE
     sampling_seed: int = 0
     shape_bucketed_batching: bool = False
+    # Set only when this mixed-video run supervises action and state from a
+    # LeRobot v3.0 table. Video-only runs leave it unset.
+    action_table_root: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -324,10 +327,29 @@ class MixedVideoDataConfig(DataConfig):
             raise ValueError("`mixed_video` requires at least one enabled video source.")
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("Enabled mixed-video `source_id` values must be unique.")
-        if self.action_schema.action_horizon != 0 or self.action_schema.state_horizon != 0:
-            raise ValueError("`mixed_video` is video-only; set action_horizon=0 and state_horizon=0.")
-        if self.sample_construction.action_horizon != 0 or self.sample_construction.state_horizon != 0:
-            raise ValueError("`mixed_video` sample_construction must use zero action/state horizons.")
+        action_table_root = None if self.action_table_root is None else str(self.action_table_root).strip()
+        object.__setattr__(self, "action_table_root", action_table_root or None)
+        schema_horizons = (self.action_schema.action_horizon, self.action_schema.state_horizon)
+        sample_horizons = (self.sample_construction.action_horizon, self.sample_construction.state_horizon)
+        if self.action_table_root is None:
+            if schema_horizons != (0, 0):
+                raise ValueError(
+                    "`mixed_video` is video-only unless `action_table_root` names the raw table. "
+                    "Set action_horizon=0 and state_horizon=0, or set `action_table_root`."
+                )
+            if sample_horizons != (0, 0):
+                raise ValueError("`mixed_video` sample_construction must use zero action/state horizons.")
+        else:
+            if self.action_schema.action_horizon <= 0 or self.action_schema.state_horizon <= 0:
+                raise ValueError("`action_table_root` requires positive action_horizon and state_horizon.")
+            if self.action_schema.action_dim <= 0 or self.action_schema.state_dim <= 0:
+                raise ValueError("`action_table_root` requires positive action_dim and state_dim.")
+            if self.action_schema.action_horizon % self.num_frames != 0:
+                raise ValueError("`action_horizon` must be divisible by `num_frames`.")
+            if sample_horizons != schema_horizons:
+                raise ValueError(
+                    "`sample_construction` action_horizon and state_horizon must match `action_schema`."
+                )
         if self.sample_construction.num_frames != self.num_frames:
             raise ValueError("`mixed_video` requires data.num_frames and sample_construction.num_frames to match.")
         if self.sample_construction.frame_stride != self.frame_stride:

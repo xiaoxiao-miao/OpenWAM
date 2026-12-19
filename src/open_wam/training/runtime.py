@@ -202,6 +202,36 @@ class TrainingRuntime:
             )
         trainability_report = apply_training_component_controls(model, config.training)
         dynamics_metric_namespace = model.action_decoder.dynamics_metric_namespace
+        # Load video-pretrain weights before FSDP shards the parameters, then
+        # interpolate the action expert from those loaded video blocks.
+        initialization_checkpoint = None
+        if config.trainer.initialize_weights_from is not None:
+            output_dir = resolve_runtime_output_dir(config)
+            checkpoint_root = (
+                Path(config.trainer.checkpoint_dir)
+                if config.trainer.checkpoint_dir
+                else output_dir / "checkpoints"
+            )
+            initialization_manager = CheckpointManager(
+                root_dir=checkpoint_root,
+                config=config,
+                checkpoint_mode=config.trainer.checkpoint_mode,
+                max_checkpoints_to_keep=config.trainer.max_checkpoints_to_keep,
+                export_runtime_backbone=config.trainer.export_runtime_backbone,
+                runtime_backbone_export_keys=runtime_backbone_export_keys,
+            )
+            initialization_checkpoint = initialization_manager.initialize_weights(
+                path=config.trainer.initialize_weights_from,
+                model=model,
+                map_location="cpu",
+            )
+            reinitialize_action_expert = getattr(
+                policy_variant,
+                "reinitialize_action_expert_from_video",
+                None,
+            )
+            if visual_tower is not None and callable(reinitialize_action_expert):
+                reinitialize_action_expert(visual_tower)
         model = strategy.prepare_model(model)
         batch_adapter = build_batch_adapter(config.trainer.batch_adapter)
         step_executor = PipelineTrainStepExecutor(
@@ -254,7 +284,12 @@ class TrainingRuntime:
             dataset_artifacts=dataset_artifacts,
             auxiliary_validation_runs=auxiliary_validation_runs,
         )
-        if config.trainer.initialize_weights_from is not None:
+        if initialization_checkpoint is not None:
+            runtime.log_sink.log_event(
+                name="initialize_weights",
+                payload={"resolved_checkpoint_path": str(initialization_checkpoint)},
+            )
+        elif config.trainer.initialize_weights_from is not None:
             runtime.initialize_weights(config.trainer.initialize_weights_from)
         if config.trainer.resume_from is not None:
             runtime.resume(config.trainer.resume_from)

@@ -10,12 +10,25 @@ import yaml
 from torch.utils.data import Dataset
 
 import open_wam.evals.evaluate as evaluate_module
-from open_wam.configs import load_experiment_config
+from open_wam.configs import BatchAdapterName, load_experiment_config
 from open_wam.data import WAMSample
-from open_wam.evals.evaluate import resolve_evaluation_request, run_evaluation
+from open_wam.evals.evaluate import (
+    _uses_latent_dataset,
+    resolve_evaluation_request,
+    run_evaluation,
+)
 from open_wam.pipelines import build_variant_pipeline_from_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_latent_batch_adapter_selects_latent_eval_dataset() -> None:
+    mixed_video = type("Data", (), {"dataset_type": "mixed_video"})()
+    latent_local = type("Data", (), {"dataset_type": "lerobot_v2_latent_local"})()
+
+    assert _uses_latent_dataset(mixed_video, batch_adapter=BatchAdapterName.LATENTS)
+    assert not _uses_latent_dataset(mixed_video, batch_adapter=BatchAdapterName.VIEWS)
+    assert _uses_latent_dataset(latent_local, batch_adapter=BatchAdapterName.VIEWS)
 
 
 def test_legacy_evaluate_pickle_globals_resolve_to_contract_owners() -> None:

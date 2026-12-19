@@ -15,6 +15,7 @@ from open_wam.configs import (
     MixedVideoRandomMode,
     MixedVideoViewCombinationConfig,
     MixedVideoWeightMode,
+    WindowSamplingMode,
 )
 
 if TYPE_CHECKING:
@@ -98,6 +99,19 @@ class MixedVideoWindowPlanner:
                 if episode_length <= 0:
                     continue
                 repeat_count = _latent_view_combination_repeat_count(combination, combinations)
+                if self.data_config.sample_construction.mode is WindowSamplingMode.UNIFORM_SEGMENT:
+                    for _ in range(repeat_count):
+                        windows.append(
+                            MixedVideoWindowRecord(
+                                episode_key=episode_key,
+                                observation_start=0,
+                                observed_prefix_frames=episode_length,
+                                future_suffix_frames=0,
+                                view_combination_name=combination.name,
+                                view_combination_slots=combination.slots,
+                            )
+                        )
+                    continue
                 for start in range(0, episode_length, self.data_config.sample_stride):
                     bucket = self._select_valid_causal_bucket(
                         episode,

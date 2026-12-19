@@ -14,6 +14,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from open_wam.configs import (
+    BatchAdapterName,
     DataConfig,
     DataSplit,
     EvalMode,
@@ -144,8 +145,9 @@ def _build_eval_dataloader(
     *,
     split: DataSplit,
     batch_size_override: int | None,
+    batch_adapter: BatchAdapterName | str,
 ) -> DataLoader[WAMBatch | LatentWAMBatch]:
-    uses_latents = _uses_latent_dataset(data_config)
+    uses_latents = _uses_latent_dataset(data_config, batch_adapter=batch_adapter)
     if uses_latents:
         train_dataset, val_dataset = build_train_val_latent_datasets(data_config)
     else:
@@ -172,8 +174,9 @@ def _select_eval_dataset(
     data_config: DataConfig,
     *,
     split: DataSplit,
+    batch_adapter: BatchAdapterName | str,
 ) -> Dataset[WAMSample] | Dataset[LatentWAMSample]:
-    if _uses_latent_dataset(data_config):
+    if _uses_latent_dataset(data_config, batch_adapter=batch_adapter):
         train_dataset, val_dataset = build_train_val_latent_datasets(data_config)
     else:
         train_dataset, val_dataset = build_train_val_datasets(data_config)
@@ -184,7 +187,20 @@ def _select_eval_dataset(
     raise ValueError(f"Unsupported eval split '{split}'. Expected 'train' or 'val'.")
 
 
-def _uses_latent_dataset(data_config: DataConfig) -> bool:
+def _uses_latent_dataset(
+    data_config: DataConfig,
+    *,
+    batch_adapter: BatchAdapterName | str,
+) -> bool:
+    """Match the training runtime: latents follow the batch adapter.
+
+    ``lerobot_v2_latent_local`` stays on the latent builder even when an older
+    eval config leaves the adapter unset. ``mixed_video`` with
+    ``batch_adapter: latents`` uses the same latent windows as training.
+    """
+
+    if BatchAdapterName(batch_adapter) is BatchAdapterName.LATENTS:
+        return True
     return str(data_config.dataset_type) == "lerobot_v2_latent_local"
 
 
@@ -246,6 +262,7 @@ def run_evaluation(
                 experiment_config.data,
                 split=request.split,
                 batch_size_override=request.batch_size,
+                batch_adapter=experiment_config.trainer.batch_adapter,
             )
             for batch_index, batch in enumerate(dataloader):
                 if batch_index >= request.max_batches:
@@ -313,7 +330,11 @@ def run_evaluation(
                     )
                 num_batches += 1
         elif request.mode in {EvalMode.TRAJECTORY, EvalMode.TRAJECTORY_OPEN_LOOP}:
-            dataset = _select_eval_dataset(experiment_config.data, split=request.split)
+            dataset = _select_eval_dataset(
+                experiment_config.data,
+                split=request.split,
+                batch_adapter=experiment_config.trainer.batch_adapter,
+            )
             episode_groups = _group_dataset_indices_by_episode(dataset)
             if request.max_trajectories is not None:
                 episode_groups = episode_groups[: request.max_trajectories]

@@ -267,6 +267,77 @@ def _set_model_state_dict(
     set_model_state_dict(model, model_state_dict, options=options)
 
 
+_CORE_BLOCK_PREFIX = "visual_tower.core.blocks."
+_PACKED_VIDEO_BLOCK_PREFIX = "policy_variant.packed_block_stack.packed_blocks."
+
+
+def _remap_video_blocks_onto_packed_stack(
+    state: dict[str, Any],
+    expected_keys: frozenset[str],
+) -> dict[str, Any]:
+    """Point video-pretrain block keys at the dual-expert packed video blocks.
+
+    Assembly moves ``visual_tower.core.blocks`` into
+    ``packed_blocks.{i}.video_block`` before weights are loaded. A video-only
+    checkpoint still uses the pre-move names.
+    """
+
+    remapped: dict[str, Any] = {}
+    for key, value in state.items():
+        if not key.startswith(_CORE_BLOCK_PREFIX):
+            remapped[key] = value
+            continue
+        rest = key[len(_CORE_BLOCK_PREFIX) :]
+        index, separator, suffix = rest.partition(".")
+        if not separator or not index.isdigit() or not suffix:
+            remapped[key] = value
+            continue
+        packed_key = (
+            f"{_PACKED_VIDEO_BLOCK_PREFIX}{index}.video_block.{suffix}"
+        )
+        if packed_key in expected_keys and key not in expected_keys:
+            remapped[packed_key] = value
+            continue
+        remapped[key] = value
+    return remapped
+
+
+def _drop_shape_mismatched_state(
+    state: dict[str, Any],
+    model_state: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep non-strict load from copying a tensor into a different shape.
+
+    FSDP broadcasts the checkpoint tensor and slices it with the model's shard
+    placement. A leading dimension of 1 copied into a width-16 projection
+    produces an empty slice on most ranks and the copy fails.
+    """
+
+    dropped: list[str] = []
+    kept: dict[str, Any] = {}
+    for key, value in state.items():
+        target = model_state.get(key)
+        if (
+            torch.is_tensor(value)
+            and torch.is_tensor(target)
+            and tuple(value.shape) != tuple(target.shape)
+        ):
+            dropped.append(key)
+            continue
+        kept[key] = value
+    if dropped:
+        preview = ", ".join(dropped[:8])
+        suffix = "" if len(dropped) <= 8 else ", ..."
+        warnings.warn(
+            "Ignoring "
+            f"{len(dropped)} checkpoint tensor(s) whose shape does not match "
+            f"the current model: {preview}{suffix}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return kept
+
+
 def _filter_unexpected_model_state(
     expected_keys: frozenset[str],
     model_state_dict: dict[str, Any],
@@ -704,11 +775,19 @@ class CheckpointManager:
                     )
                 payload = loaded_payload
                 model_state = _normalize_checkpoint_state_dict(payload)
+                model_state = _remap_video_blocks_onto_packed_stack(
+                    model_state,
+                    expected_state_keys,
+                )
                 if not frozenset(model_state).intersection(expected_state_keys):
                     raise ValueError(
                         f"Checkpoint {checkpoint_path} has no parameters matching "
                         "the current model."
                     )
+                model_state = _drop_shape_mismatched_state(
+                    model_state,
+                    model.state_dict(),
+                )
             except Exception as error:
                 validation_error = error
         _raise_checkpoint_validation_error(validation_error)

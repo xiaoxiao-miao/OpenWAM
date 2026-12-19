@@ -4,6 +4,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 import hashlib
+import random
 from typing import Any
 
 import torch
@@ -15,11 +16,14 @@ from open_wam.configs import (
     MixedVideoDataConfig,
     MixedVideoMissingStreamPolicy,
     MixedVideoSourceFormat,
+    WindowSamplingMode,
 )
 
+from .condition_alignment import align_latent_window_supervision
 from .contracts import WAMSample
 from .distributed_sampling import EpochOrderDistributedSampler
 from .latent_contracts import LatentWAMSample
+from .lerobot_v3_action_table import LeRobotV3ActionTable
 from .latent_view_assembly import assemble_mixed_video_latent_views
 from .mixed_video_catalog_assembly import (
     load_mixed_video_catalog as load_mixed_video_catalog,
@@ -44,7 +48,7 @@ from .mixed_video_decode import (
     resolve_mixed_video_observation_fps as resolve_mixed_video_observation_fps,
     transform_frame as transform_frame,
 )
-from .mixed_video_latent_storage import MixedVideoLatentRepository
+from .mixed_video_latent_storage import MixedVideoLatentRepository, MixedVideoLatentSidecar
 from .mixed_video_planning import (
     MixedVideoWindowPlanner,
     MixedVideoWindowRecord as MixedVideoWindowRecord,
@@ -497,27 +501,46 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
             window.observation_start + offset * self.data_config.frame_stride
             for offset in range(window.valid_video_frames)
         ]
-        video_latents, assembly_metadata = self._build_latents(
+        video_latents, assembly_metadata, condition_latents, sidecars = self._build_latents(
             episode,
             frame_indices,
             valid_frame_count=window.valid_video_frames,
             view_combination_slots=window.view_combination_slots,
         )
-        action_shape = (
-            self.data_config.action_schema.action_horizon,
-            self.data_config.action_schema.action_dim,
-        )
-        state_shape = (
-            self.data_config.action_schema.state_horizon,
-            self.data_config.action_schema.state_dim,
-        )
+        if self.data_config.action_table_root:
+            supervision = self._aligned_supervision(episode, frame_indices, sidecars)
+            actions = supervision["actions"]
+            action_mask = supervision["action_mask"]
+            state = supervision["state"]
+            state_mask = supervision["state_mask"]
+            proprio_context_frames = supervision["proprio_context_frames"]
+            proprio_context_frames_mask = supervision["proprio_context_frames_mask"]
+        else:
+            action_shape = (
+                self.data_config.action_schema.action_horizon,
+                self.data_config.action_schema.action_dim,
+            )
+            state_shape = (
+                self.data_config.action_schema.state_horizon,
+                self.data_config.action_schema.state_dim,
+            )
+            actions = torch.zeros(action_shape, dtype=torch.float32)
+            action_mask = torch.zeros(action_shape, dtype=torch.float32)
+            state = torch.zeros(state_shape, dtype=torch.float32)
+            state_mask = torch.zeros(state_shape, dtype=torch.float32)
+            proprio_context_frames = None
+            proprio_context_frames_mask = None
+            condition_latents = None
         task_text = episode.tasks[0] if episode.tasks else None
         return LatentWAMSample(
             video_latents=video_latents,
-            actions=torch.zeros(action_shape, dtype=torch.float32),
-            action_mask=torch.zeros(action_shape, dtype=torch.float32),
-            state=torch.zeros(state_shape, dtype=torch.float32),
-            state_mask=torch.zeros(state_shape, dtype=torch.float32),
+            actions=actions,
+            action_mask=action_mask,
+            state=state,
+            state_mask=state_mask,
+            condition_latents=condition_latents,
+            proprio_context_frames=proprio_context_frames,
+            proprio_context_frames_mask=proprio_context_frames_mask,
             task_text=task_text,
             metadata={
                 "dataset_type": self.data_config.dataset_type,
@@ -545,8 +568,32 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
                     if stream.target_slot in window.view_combination_slots
                 },
                 "tasks": list(episode.tasks),
+                **self._uniform_segment_metadata(
+                    index,
+                    segment_length=window.valid_video_frames,
+                ),
             },
         )
+
+    def _uniform_segment_metadata(self, index: int, *, segment_length: int) -> dict[str, Any]:
+        """Record the full-clip segment and the chunk/window draw used at train time."""
+
+        if self.data_config.sample_construction.mode is not WindowSamplingMode.UNIFORM_SEGMENT:
+            return {}
+        sampled_chunk_size, sampled_window_size = _sample_attention_geometry(
+            self.data_config,
+            segment_length=segment_length,
+            index=index,
+        )
+        return {
+            "window_sampling_mode": WindowSamplingMode.UNIFORM_SEGMENT.value,
+            "segment_length_frames": int(segment_length),
+            "sampled_chunk_size": sampled_chunk_size,
+            "sampled_window_size": sampled_window_size,
+            "latent_loss_frame_start": 0,
+            "latent_loss_frame_end": int(segment_length),
+            "frame_shift": 0,
+        }
 
     def _build_latents(
         self,
@@ -555,7 +602,7 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
         *,
         valid_frame_count: int,
         view_combination_slots: Sequence[str],
-    ) -> tuple[torch.Tensor, dict[str, Any]]:
+    ) -> tuple[torch.Tensor, dict[str, Any], torch.Tensor | None, tuple[MixedVideoLatentSidecar, ...]]:
         streams_by_slot: dict[str, MixedVideoStreamRecord] = {}
         for stream in sorted(episode.streams, key=lambda item: item.stream_index):
             streams_by_slot.setdefault(stream.target_slot, stream)
@@ -569,7 +616,10 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
             if not valid_combinations:
                 raise KeyError(f"Mixed-video latent episode {episode.key!r} has no valid latent view combinations.")
             slots = valid_combinations[0].slots
+        supervise = bool(self.data_config.action_table_root)
         selected_latents: list[torch.Tensor] = []
+        selected_conditions: list[torch.Tensor] = []
+        sidecars: list[MixedVideoLatentSidecar] = []
         index_tensor = torch.tensor(frame_indices, dtype=torch.long)
         for slot in slots:
             stream = streams_by_slot.get(slot)
@@ -584,7 +634,8 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
                     "and has no latent sidecar for trainer.batch_adapter=latents. Encode this source first or "
                     "set source_format=rgb_and_latent/latent."
                 )
-            latents = self._latent_repository.load(stream)
+            sidecar = self._latent_repository.load_sidecar(stream, with_supervision=supervise)
+            latents = sidecar.video
             if index_tensor.numel() and int(index_tensor.max().item()) >= int(latents.shape[1]):
                 raise IndexError(
                     f"Mixed-video sample requested latent frame {int(index_tensor.max().item())} from "
@@ -592,15 +643,86 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
                     f"but decoded latent stream has {latents.shape[1]} frames."
                 )
             selected_latents.append(latents.index_select(1, index_tensor))
+            if supervise:
+                if sidecar.condition is None:
+                    raise ValueError(
+                        f"Latent sidecar for source={stream.source_id}, episode={stream.episode_index}, "
+                        f"stream={stream.stream_key} has no condition_latent. Append it with "
+                        "scripts/pretraining/encoding/append_single_frame_condition.py before training."
+                    )
+                sidecars.append(sidecar)
+                selected_conditions.append(sidecar.condition.index_select(1, index_tensor))
+        canvas_view_count = _latent_view_assembly_canvas_view_count(self.data_config)
         assembled, assembly_metadata = assemble_mixed_video_latent_views(
             selected_latents,
             slots=slots,
-            canvas_view_count=_latent_view_assembly_canvas_view_count(self.data_config),
+            canvas_view_count=canvas_view_count,
         )
+        condition = None
+        if supervise:
+            self._require_shared_frame_ids(sidecars)
+            conditioned, _condition_metadata = assemble_mixed_video_latent_views(
+                selected_conditions,
+                slots=slots,
+                canvas_view_count=canvas_view_count,
+            )
+            condition = self._pad_latent_frames(conditioned, valid_frame_count=valid_frame_count)
         return (
             self._pad_latent_frames(assembled, valid_frame_count=valid_frame_count),
             assembly_metadata,
+            condition,
+            tuple(sidecars),
         )
+
+    def _aligned_supervision(
+        self,
+        episode: MixedVideoEpisodeRecord,
+        frame_indices: Sequence[int],
+        sidecars: tuple[MixedVideoLatentSidecar, ...],
+    ) -> dict[str, torch.Tensor]:
+        if episode.episode_index is None:
+            raise ValueError(f"Mixed-video episode {episode.key!r} has no episode_index for the action table.")
+        if not sidecars or not sidecars[0].frame_ids:
+            raise ValueError(f"Mixed-video episode {episode.key!r} sidecar has no frame_ids.")
+        schema = self.data_config.action_schema
+        actions_per_latent = int(schema.action_horizon) // int(self.data_config.num_frames)
+        action_rows, state_rows = self._action_table().episode(int(episode.episode_index))
+        if int(action_rows.shape[1]) != int(schema.action_dim) or int(state_rows.shape[1]) != int(schema.state_dim):
+            raise ValueError(
+                f"Episode {episode.episode_index} table width is action {int(action_rows.shape[1])}, "
+                f"state {int(state_rows.shape[1])}; config asks for "
+                f"{int(schema.action_dim)} and {int(schema.state_dim)}."
+            )
+        reference = sidecars[0]
+        return align_latent_window_supervision(
+            frame_ids=reference.frame_ids,
+            latent_indices=frame_indices,
+            latent_num_frames=int(reference.video.shape[1]),
+            actions_per_latent=actions_per_latent,
+            action_rows=action_rows,
+            state_rows=state_rows,
+            timebase_fps=reference.frame_id_timebase_fps,
+            source_fps=reference.source_fps,
+            state_horizon=int(schema.state_horizon),
+        )
+
+    def _action_table(self) -> LeRobotV3ActionTable:
+        table = getattr(self, "_robodojo_action_table", None)
+        if table is None:
+            table = LeRobotV3ActionTable(str(self.data_config.action_table_root))
+            self._robodojo_action_table = table
+        return table
+
+    @staticmethod
+    def _require_shared_frame_ids(sidecars: Sequence[MixedVideoLatentSidecar]) -> None:
+        reference = sidecars[0]
+        for sidecar in sidecars[1:]:
+            if sidecar.frame_ids != reference.frame_ids:
+                raise ValueError("Latent slots in one sample do not share frame_ids.")
+            if sidecar.frame_id_timebase_fps != reference.frame_id_timebase_fps:
+                raise ValueError("Latent slots in one sample do not share frame_id_timebase_fps.")
+            if sidecar.source_fps != reference.source_fps:
+                raise ValueError("Latent slots in one sample do not share source fps.")
 
     def _pad_latent_frames(self, latents: torch.Tensor, *, valid_frame_count: int) -> torch.Tensor:
         padded_frames = int(self.data_config.num_frames)
@@ -609,10 +731,15 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
                 f"Mixed-video selected latent count mismatch: got {latents.shape[1]}, expected {valid_frame_count}."
             )
         if latents.shape[1] > padded_frames:
-            raise ValueError(
-                f"Mixed-video bucket requested {latents.shape[1]} latent frames, "
-                f"but data.num_frames={padded_frames}."
+            full_segment = (
+                self.data_config.sample_construction.mode is WindowSamplingMode.UNIFORM_SEGMENT
+                and self.data_config.batching.mode is not BatchingMode.STRICT
             )
+            if not full_segment:
+                raise ValueError(
+                    f"Mixed-video bucket requested {latents.shape[1]} latent frames, "
+                    f"but data.num_frames={padded_frames}."
+                )
         if self.data_config.batching.mode is not BatchingMode.STRICT:
             return latents.contiguous()
         if latents.shape[1] == padded_frames:
@@ -626,6 +753,29 @@ class MixedVideoLatentWindowDataset(MixedVideoWindowDataset):
             device=latents.device,
         )
         return torch.cat([latents, padding], dim=1).contiguous()
+
+def _sample_attention_geometry(
+    data_config: MixedVideoDataConfig,
+    *,
+    segment_length: int,
+    index: int,
+) -> tuple[int, int]:
+    """Draw one chunk in 1..chunk_size and one window in 4..window_size."""
+
+    sample_config = data_config.sample_construction
+    rng = random.Random(int(data_config.sampling_seed) + int(index) * 1_000_003)
+    max_chunk_size = max(1, min(int(sample_config.chunk_size), int(segment_length)))
+    if bool(sample_config.randomize_geometry) and max_chunk_size > 1:
+        sampled_chunk_size = rng.randint(1, max_chunk_size)
+    else:
+        sampled_chunk_size = max_chunk_size
+    max_window_size = max(1, int(sample_config.window_size))
+    if bool(sample_config.randomize_geometry) and max_window_size >= 4:
+        sampled_window_size = rng.randint(4, max_window_size)
+    else:
+        sampled_window_size = max_window_size
+    return sampled_chunk_size, sampled_window_size
+
 
 def _latent_view_assembly_canvas_view_count(data_config: MixedVideoDataConfig) -> int:
     enabled = [combo for combo in data_config.latent_view_combinations if combo.enabled]

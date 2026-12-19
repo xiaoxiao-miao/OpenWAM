@@ -579,6 +579,7 @@ def _mixed_video_encoding_artifact_fingerprint(
                 # fingerprint; all tensors and other metadata stay byte-exact.
                 assert payload['data'].pop('shape_bucketed_batching') is False
                 assert payload['data'].pop('artifact_cache') is None
+                assert payload['data'].pop('action_table_root') is None
                 assert payload['backbone'].pop('prompt_cache') is None
                 artifacts[relative_path] = yaml.safe_dump(payload, sort_keys=False)
             continue

@@ -841,6 +841,7 @@ def parse_data_config(raw_value: Mapping[str, Any] | None) -> DataConfig:
                 data_raw.get("weight_mode", data_defaults.weight_mode),
             ),
             sampling_seed=data_raw.get("sampling_seed", data_defaults.sampling_seed),
+            action_table_root=data_raw.get("action_table_root", data_defaults.action_table_root),
         )
     if data_config_cls is CalvinDataConfig:
         common_data_kwargs.update(

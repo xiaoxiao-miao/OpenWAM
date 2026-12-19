@@ -154,6 +154,17 @@ class DualExpertPolicyVariant(VideoActionPolicyVariant):
     def initialize_for_training(self, visual_tower: VisualTower) -> None:
         self._maybe_initialize_action_expert(visual_tower)
 
+    def reinitialize_action_expert_from_video(self, visual_tower: VisualTower) -> None:
+        """Copy video blocks into the action expert after those weights are loaded.
+
+        Assembly interpolates the action expert before ``initialize_weights``
+        replaces the video blocks. Run this again so the expert follows the
+        loaded video transformer rather than the weights it saw at construction.
+        """
+
+        self._action_expert_initialized = False
+        self._maybe_initialize_action_expert(visual_tower)
+
     def module_topology(self, visual_tower: VisualTower) -> PolicyModuleTopology:
         """Describe action/video ownership after packed-block attachment."""
 
