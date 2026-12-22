@@ -1,11 +1,13 @@
 """Serve the RoboDojo multiview video-then-action checkpoint over XPolicyLab observations.
 
 The websocket transport stays in XPolicyLab. This module owns the training
-contract: the 288×256 head-above-wrists canvas, one Wan VAE frame, a raw
-16-wide end-effector state, and a 16-step action chunk. Those 16 actions sit
-on the 15 Hz video timeline. The server tracks the 25 Hz control step, places
-each prediction on the matching training row for the current phase, and
-interpolates the gaps before the simulator executes them.
+contract: the 288×256 head-above-wrists canvas, causal Wan latents on the
+15 Hz timeline, a raw 16-wide end-effector state, and a 16-step action chunk.
+The first call encodes the current frame. Later calls keep the episode
+session, stream-encode the newly observed 15 Hz frames, and commit those real
+latents before the next prediction. The server tracks the 25 Hz control step,
+places each prediction on the matching training row for the current phase,
+and interpolates the gaps before the simulator executes them.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ from open_wam.data.preparation.multiview.layout import Layout, Placement, render
 STATE_DIM = 16
 POSE_DIM = 7
 REPLAN_STEPS = 16
+ACTIONS_PER_LATENT = 4
+LATENT_STRIDE_FRAMES = 4
 VIDEO_FPS = 15.0
 CONTROL_FPS = 25.0
 _OFFSET_TABLE_LIMIT = 10_000
@@ -103,6 +107,59 @@ def _native_control_row(frame_id: int) -> int:
         source_fps=CONTROL_FPS,
         episode_length=_OFFSET_TABLE_LIMIT,
     )
+
+
+def control_step_for_video_frame(frame_id: int) -> int:
+    """Map one 15 Hz frame id onto the 25 Hz control step used at training."""
+
+    frame = int(frame_id)
+    if frame < 0:
+        raise ValueError(f"Video frame must be non-negative, got {frame_id}.")
+    return _native_control_row(frame)
+
+
+def is_training_control_step(control_step: int) -> bool:
+    """Training rows are exactly the control steps that a 15 Hz frame maps to."""
+
+    try:
+        video_frame_for_control_step(control_step)
+    except ValueError:
+        return False
+    return True
+
+
+def observed_video_frames_after(previous_frame: int, current_frame: int) -> list[int]:
+    """Return the newly observed 15 Hz frames between two replans.
+
+    A full chunk advances 16 training actions, which is 16 video frames and
+    4 causal latent frames. The previous frame is already in the session.
+    """
+
+    start = int(previous_frame)
+    end = int(current_frame)
+    if end <= start:
+        raise ValueError(
+            f"Observed video must advance, got previous={previous_frame}, current={current_frame}."
+        )
+    frames = list(range(start + 1, end + 1))
+    if len(frames) % LATENT_STRIDE_FRAMES:
+        raise ValueError(
+            "Observed video frames must fill complete causal latent groups of "
+            f"{LATENT_STRIDE_FRAMES}, got {len(frames)} frames from {start} to {end}."
+        )
+    return frames
+
+
+def latent_end_video_frames(observed_frames: Sequence[int]) -> list[int]:
+    """Last 15 Hz frame of each new causal latent in an observed interval."""
+
+    frames = [int(frame) for frame in observed_frames]
+    if not frames or len(frames) % LATENT_STRIDE_FRAMES:
+        raise ValueError(
+            "Latent proprio anchors need a positive multiple of "
+            f"{LATENT_STRIDE_FRAMES} observed frames, got {len(frames)}."
+        )
+    return frames[LATENT_STRIDE_FRAMES - 1 :: LATENT_STRIDE_FRAMES]
 
 
 def video_frame_for_control_step(control_step: int) -> int:
@@ -285,6 +342,15 @@ def latent_to_model(latent_thwc: torch.Tensor) -> torch.Tensor:
     return latent_thwc.permute(3, 0, 1, 2).unsqueeze(0).contiguous()
 
 
+def canvases_to_video(canvases: Sequence[np.ndarray]) -> torch.Tensor:
+    """Stack training canvases into float ``[1, 3, T, H, W]`` in ``[0, 1]``."""
+
+    if not canvases:
+        raise ValueError("Expected at least one canvas to encode.")
+    frames = [canvas_clip(canvas)[0] for canvas in canvases]
+    return torch.stack(frames, dim=1).unsqueeze(0).contiguous()
+
+
 def instruction_text(obs: Mapping[str, Any], *, default: str | None) -> str:
     value = obs.get("instruction", obs.get("task_instruction"))
     if isinstance(value, (list, tuple)):
@@ -319,10 +385,25 @@ class _Episode:
     instruction: str
     observation: Mapping[str, Any]
     sim_step: int = 0
+    observed_updates: int = 0
+    encoded_video_frame: int = -1
+    canvases: dict[int, np.ndarray] = None  # type: ignore[assignment]
+    states: dict[int, np.ndarray] = None  # type: ignore[assignment]
+    session: Any = None
+    streaming_vae: Any = None
+    pending_actions: np.ndarray | None = None
+    pending_dense_steps: int = 0
+    encoded_control_end: int = 0
+
+    def __post_init__(self) -> None:
+        if self.canvases is None:
+            self.canvases = {}
+        if self.states is None:
+            self.states = {}
 
 
 class RoboDojoVTAServer:
-    """One loaded checkpoint. Each action call starts from the latest frame."""
+    """One loaded checkpoint. An episode keeps real observed video history."""
 
     def __init__(
         self,
@@ -359,12 +440,15 @@ class RoboDojoVTAServer:
                     f"env {env_idx} instruction changed from {current.instruction!r} to {instruction!r}. "
                     "Call reset() between tasks."
                 )
-            sim_step = 0 if current is None else int(current.sim_step)
-            self._episodes[env_idx] = _Episode(
-                instruction=instruction,
-                observation=obs,
-                sim_step=sim_step,
-            )
+            if current is None:
+                episode = _Episode(instruction=instruction, observation=obs, sim_step=0)
+            else:
+                episode = current
+                episode.observation = obs
+                episode.observed_updates += 1
+                episode.sim_step = int(episode.observed_updates)
+            self._record_training_observation(episode)
+            self._episodes[env_idx] = episode
 
     def actions_for(self, env_indices: Sequence[int]) -> list[list[dict[str, np.ndarray]]]:
         if not env_indices:
@@ -400,31 +484,147 @@ class RoboDojoVTAServer:
         self.runner = VariantRolloutRunner(self.pipeline)
         self.vae = load_vae(str(vae_path.expanduser()), self.device, torch.bfloat16)
 
+    def _record_training_observation(self, episode: _Episode) -> None:
+        if not is_training_control_step(episode.sim_step):
+            return
+        frame_id = video_frame_for_control_step(episode.sim_step)
+        episode.canvases[frame_id] = composite_training_canvas(
+            collect_camera_frames(episode.observation)
+        )
+        episode.states[frame_id] = pack_bimanual_state(episode.observation["state"])
+
+    def _streaming_encoder(self, episode: _Episode):
+        from open_wam.models.visual_tower.reference_assets import WanVAEStreamingWrapper
+
+        if episode.streaming_vae is None:
+            episode.streaming_vae = WanVAEStreamingWrapper(self.vae)
+        return episode.streaming_vae
+
+    def _encode_canvases(
+        self,
+        episode: _Episode,
+        canvases: Sequence[np.ndarray],
+        *,
+        reset_cache: bool,
+    ) -> torch.Tensor:
+        """Stream-encode 15 Hz canvases into normalized ``[1, C, T, H, W]`` latents."""
+
+        encoder = self._streaming_encoder(episode)
+        if reset_cache:
+            encoder.clear_cache()
+        video = canvases_to_video(canvases).to(device=self.device, dtype=torch.float32)
+        scaled = (video * 2.0 - 1.0).to(dtype=next(self.vae.parameters()).dtype)
+        with torch.no_grad():
+            encoded = encoder.encode_chunk(scaled)
+        mu, _ = torch.chunk(encoded, 2, dim=1)
+        mean = torch.tensor(self.vae.config.latents_mean, device=mu.device).view(1, -1, 1, 1, 1)
+        std = torch.tensor(self.vae.config.latents_std, device=mu.device).view(1, -1, 1, 1, 1)
+        return ((mu.float() - mean) * (1.0 / std)).to(device=self.device)
+
+    def _require_frame(self, episode: _Episode, frame_id: int) -> tuple[np.ndarray, np.ndarray]:
+        canvas = episode.canvases.get(int(frame_id))
+        state = episode.states.get(int(frame_id))
+        if canvas is None or state is None:
+            step = control_step_for_video_frame(frame_id)
+            raise ValueError(
+                f"Missing observation for 15 Hz frame {frame_id} at control step {step}. "
+                "The client must send update_obs after every executed action."
+            )
+        return canvas, state
+
+    def _commit_observed_history(self, episode: _Episode, current_frame: int) -> torch.Tensor:
+        from open_wam.models.policy_variants import (
+            PolicyExecutionCommit,
+            PolicyObservedHistory,
+        )
+
+        if episode.session is None or episode.session.policy_state is None:
+            raise RuntimeError("Observed history requires a preceding prediction.")
+        if episode.pending_actions is None:
+            raise RuntimeError("Observed history requires the executed training actions.")
+        observed_frames = observed_video_frames_after(episode.encoded_video_frame, current_frame)
+        if len(observed_frames) != int(episode.pending_actions.shape[0]):
+            raise ValueError(
+                "Executed video frames must match the previous training action chunk: "
+                f"frames={len(observed_frames)}, actions={int(episode.pending_actions.shape[0])}."
+            )
+        canvases = [self._require_frame(episode, frame_id)[0] for frame_id in observed_frames]
+        latents = self._encode_canvases(episode, canvases, reset_cache=False)
+        expected_latents = len(observed_frames) // LATENT_STRIDE_FRAMES
+        if int(latents.shape[2]) != expected_latents:
+            raise RuntimeError(
+                "Streaming VAE produced "
+                f"{int(latents.shape[2])} latents for {len(observed_frames)} frames, "
+                f"expected {expected_latents}."
+            )
+        proprio = np.stack(
+            [self._require_frame(episode, frame_id)[1] for frame_id in latent_end_video_frames(observed_frames)],
+            axis=0,
+        )
+        source_actions = torch.as_tensor(
+            episode.pending_actions, dtype=torch.float32, device=self.device
+        )
+        adapter = self.pipeline.action_adapter
+        model_actions = source_actions if adapter is None else adapter.to_model(source_actions)
+        speculative = episode.session.policy_state.speculative_span
+        if speculative is None:
+            raise RuntimeError("The previous prediction did not publish a speculative span.")
+        history = PolicyObservedHistory(
+            video_latents=latents,
+            observation_frame_count=len(observed_frames),
+            action_history=model_actions.unsqueeze(0),
+            proprio_history=torch.as_tensor(proprio, dtype=torch.float32, device=self.device),
+            execution_commit=PolicyExecutionCommit(
+                speculative_span=speculative,
+                executed_frame_count=expected_latents,
+            ),
+        )
+        update = self.runner.reconcile_observed_history(session=episode.session, history=history)
+        if not update.applied:
+            raise RuntimeError("Policy refused the observed execution interval.")
+        episode.session = update.session
+        episode.encoded_video_frame = int(current_frame)
+        return latents[:, :, -1:]
+
     @torch.inference_mode()
     def _actions_from_observation(self, env_idx: int) -> list[dict[str, np.ndarray]]:
         from open_wam.models.policy_variants import PolicyInferContext
-        from open_wam.models.visual_tower.vae_encoding import encode_clip
 
         episode = self._episodes[int(env_idx)]
-        video_frame_for_control_step(episode.sim_step)
-        state = pack_bimanual_state(episode.observation["state"])
-        canvas = composite_training_canvas(collect_camera_frames(episode.observation))
-        clip = canvas_clip(canvas)
-        encoded = encode_clip(self.vae, clip, normalize=True)
-        latents = latent_to_model(encoded).to(device=self.device)
-        proprio = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
+        current_frame = video_frame_for_control_step(episode.sim_step)
+        self._record_training_observation(episode)
+        canvas, state = self._require_frame(episode, current_frame)
         task = (episode.instruction,)
-        # The client executes a chunk, then sends only the new frame. That frame
-        # is the condition prefix. Predicted history from the previous chunk is
-        # not treated as an observation.
-        session = self.runner.reset(task_text=task)
+        if episode.session is None:
+            if current_frame != 0 or episode.sim_step != 0:
+                raise ValueError(
+                    "An episode must start from control step 0 before history can accumulate."
+                )
+            latents = self._encode_canvases(episode, [canvas], reset_cache=True)
+            if int(latents.shape[2]) != 1:
+                raise RuntimeError(
+                    f"The first RGB frame must encode to one latent, got {int(latents.shape[2])}."
+                )
+            episode.encoded_video_frame = 0
+            episode.session = self.runner.reset(task_text=task)
+        else:
+            if episode.pending_dense_steps <= 0:
+                raise RuntimeError("The previous action chunk did not record its control length.")
+            if episode.sim_step != episode.encoded_control_end:
+                raise ValueError(
+                    "Replan observation is not the end of the previous executed chunk: "
+                    f"step={episode.sim_step}, expected={episode.encoded_control_end}."
+                )
+            latents = self._commit_observed_history(episode, current_frame)
+        proprio = torch.as_tensor(state, dtype=torch.float32, device=self.device).unsqueeze(0)
         step = self.runner.infer_step(
-            session=session,
+            session=episode.session,
             context=PolicyInferContext(state=proprio, task_text=task),
             video_latents=latents,
         )
         if step.action_plan is None:
             raise RuntimeError("Inference returned no action plan.")
+        episode.session = step.session
         source = self.pipeline.action_adapter.to_source(step.action_plan.actions)
         rows = source.detach().to(dtype=torch.float32, device="cpu").numpy()
         if rows.ndim == 3 and rows.shape[0] == 1:
@@ -435,5 +635,7 @@ class RoboDojoVTAServer:
             state,
             current_control_step=episode.sim_step,
         )
-        episode.sim_step += int(dense.shape[0])
+        episode.pending_actions = np.array(rows, dtype=np.float32, copy=True)
+        episode.pending_dense_steps = int(dense.shape[0])
+        episode.encoded_control_end = int(episode.sim_step) + int(dense.shape[0])
         return unpack_bimanual_actions(dense)

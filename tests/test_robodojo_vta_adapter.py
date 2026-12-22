@@ -10,11 +10,15 @@ from open_wam.data.condition_alignment import native_frame_index
 from open_wam.serving.robodojo_vta import (
     STATE_DIM,
     TRAINING_LAYOUT,
+    canvases_to_video,
     canvas_clip,
     composite_training_canvas,
+    control_step_for_video_frame,
     densify_training_actions_to_control_rate,
     future_action_control_offsets,
+    latent_end_video_frames,
     latent_to_model,
+    observed_video_frames_after,
     pack_bimanual_state,
     unpack_bimanual_actions,
     video_frame_for_control_step,
@@ -58,6 +62,30 @@ def test_canvas_matches_training_placement() -> None:
     clip = canvas_clip(canvas)
     assert tuple(clip.shape) == (1, 3, 288, 256)
     assert float(clip.max()) <= 1.0
+
+
+def test_history_interval_follows_causal_latent_groups() -> None:
+    frames = observed_video_frames_after(0, 16)
+    assert frames == list(range(1, 17))
+    assert latent_end_video_frames(frames) == [4, 8, 12, 16]
+    assert [control_step_for_video_frame(frame) for frame in frames] == [
+        2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 20, 22, 23, 25, 27
+    ]
+    later = observed_video_frames_after(16, 32)
+    assert later == list(range(17, 33))
+    assert latent_end_video_frames(later) == [20, 24, 28, 32]
+    assert control_step_for_video_frame(32) == 53
+
+
+def test_history_interval_rejects_a_partial_latent_group() -> None:
+    with pytest.raises(ValueError, match="complete causal latent groups"):
+        observed_video_frames_after(0, 15)
+
+
+def test_canvas_video_keeps_the_training_layout() -> None:
+    canvas = np.zeros((TRAINING_LAYOUT.height, TRAINING_LAYOUT.width, 3), dtype=np.uint8)
+    video = canvases_to_video([canvas, canvas])
+    assert tuple(video.shape) == (1, 3, 2, TRAINING_LAYOUT.height, TRAINING_LAYOUT.width)
 
 
 def test_single_frame_latent_layout() -> None:
